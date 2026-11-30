@@ -1,0 +1,11 @@
+{
+  "model": "Gemini 4 Neon (XHigh)",
+  "statusLine": {
+    "type": "command",
+    "command": "starship statusline claude-code --profile antigravity"
+  },
+  "trustedWorkspaces": [
+    "/Users/yang.yang",
+    "/Users/yang.yang/Projects/dotfiles"
+  ]
+}
