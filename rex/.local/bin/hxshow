@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+MODE = re.compile(r"^\s*(NOR|INS|SEL)\s+(.*)$")
+
+
+def rex(args, text=None, check=True):
+    proc = subprocess.run(["rex", *args], input=text, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        sys.exit(f"hxshow: rex {args[0]} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def find_helix(session):
+    data = json.loads(rex(["block", "ls", "-s", session, "--json"]))
+    blocks = data.get("blocks", []) if isinstance(data, dict) else data
+    for item in blocks:
+        block = item.get("block_id") or item.get("id")
+        if not block or block == os.environ.get("REX_BLOCK"):
+            continue
+        out = rex(["block", "call", "-s", session, "-b", block, "process"], check=False)
+        try:
+            name = json.loads(out)["foreground"]["name"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if name == "hx":
+            return block
+    return None
+
+
+def status(target):
+    lines = rex(["capture", *target, "--trim"]).rstrip("\n").split("\n")
+    for line in reversed(lines[-3:]):
+        match = MODE.match(line)
+        if match:
+            return match.group(1), match.group(2)
+    return None, lines[-1] if lines else ""
+
+
+def send(target, text):
+    rex(["send", *target], text=text)
+
+
+def key(target, *names):
+    rex(["send-key", *target, *names])
+
+
+def quote(path):
+    if re.search(r"[\s'\"]", path):
+        return "'" + path.replace("'", "''") + "'"
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="hxshow")
+    parser.add_argument("path")
+    parser.add_argument("start", nargs="?", type=int)
+    parser.add_argument("count", nargs="?", type=int, default=1)
+    parser.add_argument("--no-reload", action="store_true")
+    args = parser.parse_args()
+
+    session = os.environ.get("REX_SESSION")
+    if not session:
+        sys.exit("hxshow: REX_SESSION is not set")
+    block = find_helix(session)
+    if not block:
+        print("hxshow: no Helix pane in this Rex session")
+        sys.exit(3)
+    target = ["-s", session, "-b", block]
+
+    mode, _ = status(target)
+    if mode != "NOR":
+        print(f"hxshow: Helix is in {mode or 'an unknown'} mode; left alone")
+        sys.exit(4)
+
+    path = os.path.abspath(os.path.expanduser(args.path))
+    key(target, "esc")
+    send(target, f":open {quote(path)}")
+    key(target, "enter")
+    time.sleep(0.3)
+
+    mode, rest = status(target)
+    if os.path.basename(path) not in rest:
+        print(f"hxshow: could not open {path}: {rest.strip()}")
+        sys.exit(5)
+
+    notes = []
+    if not args.no_reload:
+        if "[+]" in rest:
+            notes.append("buffer has unsaved changes, not reloaded")
+        else:
+            send(target, ":reload")
+            key(target, "enter")
+            time.sleep(0.2)
+
+    if args.start:
+        count = max(args.count, 1)
+        middle = args.start + (count - 1) // 2
+        send(target, f"{middle}ggzz{args.start}gg{count}x")
+        key(target, "alt+;")
+        where = f"lines {args.start}-{args.start + count - 1}"
+    else:
+        send(target, "gg")
+        where = "top of file"
+    print(f"hxshow: {path} {where}" + "".join(f" ({note})" for note in notes))
+
+
+main()

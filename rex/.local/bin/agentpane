@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BASE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+OWNER = os.environ.get("REX_BLOCK", "default").replace(":", "-")
+STATE = os.path.join(BASE, "agentpane", OWNER + ".json")
+SHELL = os.path.join(BASE, "rr", OWNER)
+SESSION = os.environ.get("REX_SESSION")
+
+
+def rex(args, check=True):
+    proc = subprocess.run(["rex", *args], capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        sys.exit(f"agentpane: rex {args[0]} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def load():
+    if os.path.exists(STATE):
+        return json.load(open(STATE))
+    return []
+
+
+def save(panes):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    json.dump(panes, open(STATE, "w"))
+
+
+def shell_block():
+    if not os.path.exists(SHELL):
+        sys.exit("agentpane: no shell pane known; run rr -b BLOCK first")
+    return open(SHELL).read().strip()
+
+
+def equalize(panes):
+    stack = [shell_block()] + [pane["block"] for pane in panes]
+    for i in range(len(stack) - 1):
+        args = {
+            "direction": "vertical",
+            "before_block_id": stack[i],
+            "after_block_id": stack[i + 1],
+            "ratio": 1 / (len(stack) - i),
+        }
+        rex(["api", "call", "-s", SESSION, "session.resize_pane", json.dumps(args)])
+
+
+def open_pane(label, transcript):
+    panes = load()
+    anchor = panes[-1]["block"] if panes else shell_block()
+    out = rex(
+        [
+            "split", "-s", SESSION, "-b", anchor, "--split=below", "--ratio", "50",
+            "--label", label, "--focus=false", "--json", "--",
+            os.path.join(HERE, "agentview"), transcript,
+        ]
+    )
+    block = json.loads(out)["block_ids"][0]
+    panes.append({"label": label, "block": block})
+    save(panes)
+    equalize(panes)
+    print(f"agentpane: opened {label} as {block}")
+
+
+def close_panes(labels, everything):
+    panes = load()
+    keep = []
+    for pane in panes:
+        if everything or pane["label"] in labels or pane["block"] in labels:
+            rex(["block", "close", "-s", SESSION, pane["block"]], check=False)
+            print(f"agentpane: closed {pane['label']}")
+        else:
+            keep.append(pane)
+    save(keep)
+    equalize(keep)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agentpane")
+    sub = parser.add_subparsers(dest="action", required=True)
+    opener = sub.add_parser("open")
+    opener.add_argument("label")
+    opener.add_argument("transcript")
+    closer = sub.add_parser("close")
+    closer.add_argument("labels", nargs="*")
+    closer.add_argument("--all", action="store_true")
+    args = parser.parse_args()
+    if not SESSION:
+        sys.exit("agentpane: REX_SESSION is not set")
+    if args.action == "open":
+        open_pane(args.label, args.transcript)
+    else:
+        close_panes(args.labels, args.all)
+
+
+main()

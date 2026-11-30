@@ -1,0 +1,21 @@
+#!/bin/bash
+file="$1"
+if [ "$2" = "--once" ]; then
+  reader=(cat "$file")
+else
+  reader=(tail -n +1 -F "$file")
+fi
+"${reader[@]}" 2>/dev/null | jq --unbuffered -r '
+  def clip(n): tostring | gsub("\\s+"; " ") | if length > n then .[0:n] + "…" else . end;
+  def flat: if type == "array" then map(.text? // "") | join(" ") else . end;
+  if .type == "user" and (.message.content | type) == "string" then
+    "\u001b[1;36m▶ prompt\u001b[0m " + (.message.content | clip(600))
+  elif .type == "user" then
+    .message.content[]? | select(.type == "tool_result")
+    | "\u001b[2m  ← " + (.content | flat | clip(160)) + "\u001b[0m"
+  elif .type == "assistant" then
+    .message.content[]?
+    | if .type == "text" then .text
+      elif .type == "tool_use" then "\u001b[33m→ " + .name + "\u001b[0m " + (.input | clip(200))
+      else empty end
+  else empty end'

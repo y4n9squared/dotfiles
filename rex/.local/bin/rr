@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+IDLE = re.compile(r"^(?:\S+ )?❯\s*$")
+TYPED = re.compile(r"^(?:\S+ )?❯ \S")
+COLOR = re.compile(r"\x1b\[([0-9;]*)m❯")
+FAIL_COLORS = {"31", "91", "38;5;1", "38;5;9"}
+EXIT_CODES = {"ok": 0, "failed": 1, "running": 124}
+
+
+def rex(args, text=None):
+    proc = subprocess.run(["rex", *args], input=text, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.exit(f"rr: rex {args[0]} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def capture(target, fmt="text"):
+    flags = ["--trim", f"--format={fmt}"]
+    if fmt == "text":
+        flags.append("--unwrap")
+    return rex(["capture", *target, *flags]).rstrip("\n").split("\n")
+
+
+def result(target):
+    match = COLOR.search(capture(target, "vt")[-1])
+    if not match:
+        return "unknown"
+    return "failed" if match.group(1) in FAIL_COLORS else "ok"
+
+
+def find_start(lines, anchor):
+    if anchor is not None and anchor < len(lines):
+        return anchor if TYPED.match(lines[anchor]) else None
+    typed = [i for i, line in enumerate(lines) if TYPED.match(line)]
+    return typed[-1] if typed else None
+
+
+def body(lines, start, done):
+    if start is None:
+        return []
+    out = lines[start + 1 :]
+    if done:
+        out = out[:-1]
+        if out:
+            out.pop()
+        if out and not out[-1].strip():
+            out.pop()
+    return out
+
+
+def state_file():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    owner = os.environ.get("REX_BLOCK", "default").replace(":", "-")
+    return os.path.join(base, "rr", owner)
+
+
+def run(target, command, args):
+    anchor = None
+    if command is not None:
+        if "\n" in command:
+            sys.exit("rr: multi-line commands are not supported; run a script file")
+        before = capture(target)
+        if not IDLE.match(before[-1]):
+            sys.exit("rr: pane is busy:\n" + "\n".join(before[-3:]))
+        anchor = len(before) - 1
+        rex(["send", *target], text=command)
+        rex(["send-key", *target, "enter"])
+
+    deadline = time.monotonic() + args.timeout
+    done = False
+    while True:
+        lines = capture(target)
+        start = find_start(lines, anchor)
+        idle = bool(IDLE.match(lines[-1]))
+        if idle and start is not None and (command is None or len(lines) - 1 > start):
+            done = True
+            break
+        if idle and anchor is not None and anchor >= len(lines):
+            done = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.3)
+
+    out = body(lines, start, done)
+    state = result(target) if done else "running"
+    shown = out if args.lines == 0 else out[-args.lines :]
+    note = f"[rr: {state}, {len(out)} lines"
+    if len(shown) < len(out):
+        note += f", last {len(shown)} shown"
+    if not done:
+        note += f", still running after {args.timeout:g}s; use rr -w"
+    print(note + "]")
+    if shown:
+        print("\n".join(shown))
+    return state
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="rr")
+    parser.add_argument("command", nargs="*")
+    parser.add_argument("-n", "--lines", type=int, default=30)
+    parser.add_argument("-t", "--timeout", type=float, default=60)
+    parser.add_argument("-b", "--block")
+    parser.add_argument("-w", "--wait", action="store_true")
+    args = parser.parse_args()
+
+    session = os.environ.get("REX_SESSION")
+    remembered = state_file()
+    block = args.block
+    if not block and os.path.exists(remembered):
+        block = open(remembered).read().strip()
+    if not session or not block:
+        sys.exit("rr: need REX_SESSION and a target pane (pass -b BLOCK once)")
+    if block == os.environ.get("REX_BLOCK"):
+        sys.exit("rr: refusing to type into the agent's own pane")
+    if args.block:
+        os.makedirs(os.path.dirname(remembered), exist_ok=True)
+        with open(remembered, "w") as handle:
+            handle.write(block + "\n")
+    target = ["-s", session, "-b", block]
+
+    commands = args.command
+    if args.wait:
+        if commands:
+            parser.error("--wait takes no command")
+        sys.exit(EXIT_CODES.get(run(target, None, args), 0))
+    if not commands:
+        parser.error("a command is required unless --wait is given")
+
+    for index, command in enumerate(commands):
+        if len(commands) > 1:
+            print(f"$ {command}")
+        state = run(target, command, args)
+        if state != "ok":
+            skipped = len(commands) - index - 1
+            if skipped:
+                print(f"[rr: skipped {skipped} later command(s)]")
+            sys.exit(EXIT_CODES.get(state, 0))
+    sys.exit(0)
+
+
+main()
