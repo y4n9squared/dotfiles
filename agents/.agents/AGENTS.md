@@ -34,8 +34,11 @@
 
 These apply when running inside Rex (`REX_SESSION` is set).
 
-- Arrange the agent's tab as three equal columns, from left to right: prompt
-  (the agent's own pane), shell, and editor
+- Arrange the agent's tab as up to three equal columns, from left to right:
+  prompt (the agent's own pane), shell, and editor
+- Create the shell and editor panes only when needed: the shell pane for the
+  first command to run in it, and the editor pane, running `hx`, for the first
+  file to show
 - Open new shell panes to the right of the prompt, not below it
 - Run shell commands in the shell pane with `rr` so they can be followed:
   one command per argument instead of `&&`, and `-b <block>` on the first
